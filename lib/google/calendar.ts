@@ -134,6 +134,96 @@ export async function getBusyAndOwned(
   return { busy, owned };
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Incremental change detection (for the background watcher)
+// ─────────────────────────────────────────────────────────────────────────────
+
+export interface ChangeItem {
+  id: string;
+  status: string; // "confirmed" | "tentative" | "cancelled"
+  owned: boolean; // true if it's one of OUR scheduler blocks
+}
+export interface ChangesResult {
+  changed: ChangeItem[];
+  nextSyncToken?: string;
+  expired: boolean; // Google returned 410 — the token is stale, re-init needed
+}
+
+/**
+ * Establish a fresh incremental sync baseline for a calendar. Does a full list
+ * (bounded by timeMin) purely to read the trailing `nextSyncToken`; the events
+ * themselves are ignored. Store the token, then call listChangesSince() later.
+ */
+export async function initSyncToken(
+  cal: Calendar,
+  calendarId: string,
+  timeMin: string,
+): Promise<string | undefined> {
+  let pageToken: string | undefined;
+  let nextSyncToken: string | undefined;
+  do {
+    const res = await withRetry(() =>
+      cal.events.list({
+        calendarId,
+        singleEvents: true,
+        showDeleted: false,
+        maxResults: 2500,
+        timeMin,
+        pageToken,
+      }),
+    );
+    nextSyncToken = res.data.nextSyncToken ?? nextSyncToken;
+    pageToken = res.data.nextPageToken ?? undefined;
+  } while (pageToken);
+  return nextSyncToken;
+}
+
+/**
+ * List everything that changed on a calendar since `syncToken` (adds, edits,
+ * and deletions — deletions come back with status "cancelled"). Returns the new
+ * token to store for next time. On 410 the token is too old: {expired:true} so
+ * the caller re-initialises. Note: cancelled events usually arrive with no
+ * extendedProperties, so `owned` can't always be trusted for deletions — the
+ * caller relies on sync idempotency as the backstop against loops.
+ */
+export async function listChangesSince(
+  cal: Calendar,
+  calendarId: string,
+  syncToken: string,
+): Promise<ChangesResult> {
+  const changed: ChangeItem[] = [];
+  let pageToken: string | undefined;
+  let nextSyncToken: string | undefined;
+  try {
+    do {
+      const res = await withRetry(() =>
+        cal.events.list({
+          calendarId,
+          singleEvents: true,
+          showDeleted: true,
+          maxResults: 2500,
+          // syncToken only on the first page; paging uses pageToken alone.
+          syncToken: pageToken ? undefined : syncToken,
+          pageToken,
+        }),
+      );
+      for (const e of res.data.items ?? []) {
+        if (!e.id) continue;
+        const owned = e.extendedProperties?.private?.[OWNED_KEY] === OWNED_VAL;
+        changed.push({ id: e.id, status: e.status ?? "", owned });
+      }
+      nextSyncToken = res.data.nextSyncToken ?? nextSyncToken;
+      pageToken = res.data.nextPageToken ?? undefined;
+    } while (pageToken);
+    return { changed, nextSyncToken, expired: false };
+  } catch (e: unknown) {
+    const code = (e as { code?: number; response?: { status?: number } }).code
+      ?? (e as { response?: { status?: number } }).response?.status;
+    if (code === 410) return { changed: [], expired: true };
+    throw e;
+  }
+}
+
 /** Update the title/description of an event we own (for renames). */
 export async function patchEvent(
   cal: Calendar,

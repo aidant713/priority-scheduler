@@ -42,10 +42,14 @@ cp .env.example .env.local   # fill this in as you go through the steps below
    [`supabase/migrations/0001_init.sql`](supabase/migrations/0001_init.sql) → **Run**.
    (Safe to re-run.) This creates `tasks`, `scheduled_blocks`, `user_settings`
    with RLS and the `reorder_tasks()` function.
+   Then run [`supabase/migrations/0002_calendar_sync_state.sql`](supabase/migrations/0002_calendar_sync_state.sql)
+   the same way — it adds `calendar_sync_state` (per-calendar sync tokens) used by
+   the calendar watcher.
 3. **Project Settings → API** → copy into `.env.local`:
    - `NEXT_PUBLIC_SUPABASE_URL`
    - `NEXT_PUBLIC_SUPABASE_ANON_KEY`
-   - `SUPABASE_SERVICE_ROLE_KEY` (kept for future admin tasks; not required to run)
+   - `SUPABASE_SERVICE_ROLE_KEY` (**required** — the calendar watcher runs without a
+     user session and uses this to reach the DB)
 
 ### 3. Google Cloud — Calendar API + OAuth client
 1. <https://console.cloud.google.com> → create/select a project.
@@ -74,11 +78,13 @@ In `.env.local`:
 ```bash
 NEXT_PUBLIC_SITE_URL=http://localhost:3000
 APP_ENCRYPTION_KEY=$(openssl rand -base64 32)   # 32-byte key; encrypts the Google refresh token at rest
+CRON_SECRET=$(openssl rand -hex 32)             # shared secret for the local calendar watcher
 ```
 
 ### 6. Run
 ```bash
 npm run dev        # http://localhost:3000
+npm run watch      # (separate terminal) auto-sync when your calendar changes — see below
 npm test           # scheduler unit tests
 npm run build      # production build / typecheck
 ```
@@ -126,6 +132,29 @@ simply recreates it** from the list. The list is the source of truth — edit th
 list, not the calendar. (To stop a task being scheduled, mark it done/archived or
 delete it.)
 
+### Calendar auto-sync (`npm run watch` + `POST /api/calendar/check`)
+Out of the box the app only syncs when *you* change the task list. The **watcher**
+adds the reverse: when you add/move/delete a **real** event in Google Calendar
+(say a meeting at midday), your tasks reshuffle around it automatically.
+
+- `scripts/watch-calendar.mjs` (run with `npm run watch`) is a tiny local loop that
+  POSTs to `/api/calendar/check` every `WATCH_INTERVAL_SECONDS` (default 60s),
+  authenticated with `CRON_SECRET`. It uses **zero AI tokens** — just a timed HTTP
+  ping to your own app.
+- `/api/calendar/check` asks Google, per calendar, *"what changed since last time?"*
+  using a stored **incremental sync token** (`calendar_sync_state`). That call is
+  cheap and returns nothing when nothing changed.
+- It triggers a sync **only when a non-app event changed**. Our own event-writing is
+  filtered out (by the `prioritySchedulerOwned` marker + advancing the sync token
+  past our writes), so it never chases its own tail. Even if a stray trigger slips
+  through, `runSync` is **idempotent** when nothing real changed — it writes nothing,
+  so there's nothing to re-trigger. No loops.
+- Latency = one poll interval. It only runs while `npm run watch` (and `npm run dev`)
+  are running; close your laptop and syncing pauses until you're back.
+
+The sync logic itself lives in `lib/sync/runSync.ts`, shared by both `/api/sync`
+(the app's own button/mutations) and the watcher.
+
 ---
 
 ## Data model
@@ -142,10 +171,12 @@ URL** and to the Google OAuth client's authorized origins/redirects, and update
 
 ## Project layout
 ```
-app/            pages (list, settings, login) + api routes (tasks, sync, settings, calendars, auth)
+app/            pages (list, settings, login) + api routes (tasks, sync, calendar/check, settings, calendars, auth)
 components/     TaskBoard, TaskList, TaskRow, QuickAdd, WeekView, SettingsForm, SyncIndicator
 lib/scheduler/  buildSchedule (pure) + tests
-lib/google/     googleapis calendar wrapper
-lib/supabase/   server/client/middleware
-supabase/migrations/  schema + RLS
+lib/sync/       runSync — shared sync logic (used by /api/sync and the watcher)
+lib/google/     googleapis calendar wrapper (+ incremental change detection)
+lib/supabase/   server/client/middleware + admin (service-role, for the watcher)
+scripts/        watch-calendar.mjs — local calendar watcher (npm run watch)
+supabase/migrations/  schema + RLS (0001 init, 0002 calendar_sync_state)
 ```
