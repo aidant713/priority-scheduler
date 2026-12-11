@@ -13,6 +13,8 @@ export function CompletedList({ initial, tz }: { initial: CompletedTask[]; tz: s
   const [tasks, setTasks] = useState(initial);
 
   async function restore(id: string) {
+    const title = tasks.find((t) => t.id === id)?.title ?? "this task";
+    if (!confirm(`Put "${title}" back on your active list?`)) return;
     setTasks((p) => p.filter((t) => t.id !== id)); // optimistic
     await fetch(`/api/tasks/${id}`, {
       method: "PATCH",

@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { DateTime } from "luxon";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -22,7 +22,11 @@ const H = { "content-type": "application/json" };
 interface UndoEntry {
   label: string;
   undo: () => Promise<void>;
+  at?: number;
 }
+// Undo only reaches back this far. An unbounded stack in a long-lived PWA let a
+// stray Undo tap days later silently reopen a completed task (Blake, 2026-12-08).
+const UNDO_WINDOW_MS = 2 * 60 * 1000;
 
 export default function TaskBoard({
   initialTasks,
@@ -114,13 +118,39 @@ export default function TaskBoard({
     debounce.current = setTimeout(runSync, 800);
   }, [googleConnected, runSync]);
 
+  const pruneUndo = useCallback(() => {
+    const cutoff = Date.now() - UNDO_WINDOW_MS;
+    undoStack.current = undoStack.current.filter((e) => (e.at ?? 0) >= cutoff);
+    setUndoLabel(undoStack.current[undoStack.current.length - 1]?.label ?? null);
+  }, []);
+
   const pushUndo = useCallback((entry: UndoEntry) => {
-    undoStack.current.push(entry);
+    undoStack.current.push({ ...entry, at: Date.now() });
     if (undoStack.current.length > 25) undoStack.current.shift();
     setUndoLabel(entry.label);
   }, []);
 
+  // expire old undo entries even while the app just sits open
+  useEffect(() => {
+    const t = setInterval(pruneUndo, 15_000);
+    return () => clearInterval(t);
+  }, [pruneUndo]);
+
+  // reload the live list whenever the app comes back into view, so a tab/PWA left
+  // open on another device never shows (or acts on) a stale list
+  useEffect(() => {
+    const onVisible = async () => {
+      if (document.visibilityState !== "visible") return;
+      pruneUndo();
+      const res = await fetch("/api/tasks").catch(() => null);
+      if (res?.ok) setTasks((await res.json()).tasks ?? []);
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
+  }, [pruneUndo]);
+
   const doUndo = useCallback(async () => {
+    pruneUndo();
     const entry = undoStack.current.pop();
     setUndoLabel(undoStack.current[undoStack.current.length - 1]?.label ?? null);
     if (!entry) return;
@@ -130,7 +160,7 @@ export default function TaskBoard({
       setSync("error");
     }
     scheduleSync();
-  }, [scheduleSync]);
+  }, [scheduleSync, pruneUndo]);
 
   // ── mutations (optimistic; persist; push an inverse; debounce a resync) ────
   const addTask = useCallback(
@@ -155,13 +185,21 @@ export default function TaskBoard({
     async (ordered: Task[]) => {
       const prev = tasks;
       setTasks(ordered);
-      const res = await fetch("/api/tasks/reorder", {
-        method: "POST",
-        headers: H,
-        body: JSON.stringify({ orderedIds: ordered.map((t) => t.id) }),
-      });
-      if (!res.ok) {
+      // retry + catch: a dropped request (network error, not an HTTP error) used to
+      // throw past the revert, leaving the new order on screen, unsaved, still "Synced"
+      let ok = false;
+      for (let i = 0; i < 3 && !ok; i++) {
+        if (i) await new Promise((r) => setTimeout(r, 1000 * i));
+        const res = await fetch("/api/tasks/reorder", {
+          method: "POST",
+          headers: H,
+          body: JSON.stringify({ orderedIds: ordered.map((t) => t.id) }),
+        }).catch(() => null);
+        ok = !!res?.ok;
+      }
+      if (!ok) {
         setTasks(prev);
+        setSyncErr("Couldn't save the new order — it's been put back. Try the drag again.");
         setSync("error");
         return;
       }
@@ -268,13 +306,21 @@ export default function TaskBoard({
       const removed = prev.find((t) => t.id === id);
       if (!removed) return;
       setTasks((p) => p.filter((t) => t.id !== id));
-      const res =
-        mode === "done"
-          ? await fetch(`/api/tasks/${id}`, { method: "PATCH", headers: H, body: JSON.stringify({ status: "done" }) })
-          : await fetch(`/api/tasks/${id}`, { method: "DELETE" });
-      if (!res.ok) {
+      // retry: a flaky request used to snap the task back with only a tiny error dot
+      let ok = false;
+      for (let i = 0; i < 3 && !ok; i++) {
+        if (i) await new Promise((r) => setTimeout(r, 1000 * i));
+        const res = await (mode === "done"
+          ? fetch(`/api/tasks/${id}`, { method: "PATCH", headers: H, body: JSON.stringify({ status: "done" }) })
+          : fetch(`/api/tasks/${id}`, { method: "DELETE" })
+        ).catch(() => null);
+        ok = !!res?.ok;
+      }
+      if (!ok) {
         setTasks(prev);
+        setSyncErr(`Couldn't ${mode === "done" ? "mark done" : "delete"} "${removed.title}" — it's back on the list. Try again.`);
         setSync("error");
+        alert(`Couldn't ${mode === "done" ? "mark done" : "delete"} "${removed.title}". It's still on your list — try again.`);
         return;
       }
       const prevIds = prev.map((t) => t.id);
@@ -346,9 +392,9 @@ export default function TaskBoard({
             onClick={doUndo}
             disabled={!undoLabel}
             title={undoLabel ? `Undo: ${undoLabel}` : "Nothing to undo"}
-            className="whitespace-nowrap rounded-lg border border-neutral-200 bg-white px-3 py-1.5 text-sm text-neutral-700 enabled:hover:bg-neutral-50 disabled:opacity-40"
+            className="max-w-full truncate whitespace-nowrap rounded-lg border border-neutral-200 bg-white px-3 py-1.5 text-sm text-neutral-700 enabled:hover:bg-neutral-50 disabled:opacity-40 sm:max-w-xs"
           >
-            ↶ Undo
+            ↶ Undo{undoLabel ? `: ${undoLabel}` : ""}
           </button>
           <Link
             href="/completed"

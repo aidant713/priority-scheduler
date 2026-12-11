@@ -326,6 +326,23 @@ export async function insertEvents(
   return ids;
 }
 
+/**
+ * True when Google rejected the refresh token itself (revoked, expired, or —
+ * common for OAuth apps still in "Testing" — aged past the 7-day limit). The
+ * token can't be salvaged; the user must reconnect. Google returns HTTP 400 with
+ * body { error: "invalid_grant" }, surfaced by googleapis in a few shapes.
+ */
+export function isInvalidGrant(e: unknown): boolean {
+  const err = e as {
+    message?: string;
+    response?: { data?: { error?: string } };
+    errors?: { reason?: string }[];
+  };
+  if (err.response?.data?.error === "invalid_grant") return true;
+  if (err.errors?.[0]?.reason === "invalid_grant") return true;
+  return typeof err.message === "string" && err.message.includes("invalid_grant");
+}
+
 // Retry Google's transient errors (rate limits, backend blips). Calendar API
 // signals rate limiting with HTTP 403 + reason rateLimitExceeded/userRateLimitExceeded.
 function isTransient(e: unknown): boolean {
